@@ -1,5 +1,6 @@
 "use client";
 
+import AuthGuard from "@/components/AuthGuard";
 import CitationForm from "@/components/CitationForm";
 import CitationNetwork from "@/components/CitationNetwork";
 import DataBackup from "@/components/DataBackup";
@@ -118,11 +119,12 @@ export default function HomePage() {
   }
 
   return (
-    <main className="min-h-screen bg-[#071312] text-slate-100">
-      <header className="border-b border-white/10 px-5 py-7">
-        <div className="mx-auto max-w-5xl">
-          <p className="text-xs font-semibold uppercase tracking-[0.25em] text-teal-300">
-            Paper Trail
+    <AuthGuard>
+      <main className="min-h-screen bg-[#071312] text-slate-100">
+        <header className="border-b border-white/10 px-5 py-7">
+          <div className="mx-auto max-w-5xl">
+            <p className="text-xs font-semibold uppercase tracking-[0.25em] text-teal-300">
+              Paper Trail
           </p>
 
           <h1 className="mt-3 text-2xl font-semibold sm:text-3xl">
@@ -436,5 +438,6 @@ export default function HomePage() {
         </section>
       </div>
     </main>
+    </AuthGuard>
   );
 }
