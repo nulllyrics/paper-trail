@@ -3,14 +3,47 @@ import {
   NextResponse,
 } from "next/server";
 
-import {
-  mapOpenAlexWork,
-  normalizeDoi,
-  type OpenAlexListResponse,
-  type OpenAlexWork,
-} from "@/lib/openalex";
+const OPENALEX_WORKS_URL = [
+  "https:",
+  "",
+  "api.openalex.org",
+  "works",
+].join("/");
 
-export const runtime = "nodejs";
+type OpenAlexWork = {
+  id: string;
+  doi: string | null;
+  title: string;
+  publication_year: number | null;
+  cited_by_count: number;
+
+  referenced_works?: string[];
+
+  authorships?: {
+    author?: {
+      display_name?: string;
+    };
+  }[];
+
+  primary_location?: {
+    landing_page_url?: string | null;
+  } | null;
+
+  best_oa_location?: {
+    landing_page_url?: string | null;
+    pdf_url?: string | null;
+  } | null;
+
+  topics?: {
+    id: string;
+    display_name: string;
+    score?: number;
+  }[];
+};
+
+type OpenAlexResponse = {
+  results: OpenAlexWork[];
+};
 
 export async function GET(
   request: NextRequest
@@ -24,7 +57,7 @@ export async function GET(
     return NextResponse.json(
       {
         error:
-          "DOIまたは論文タイトルを入力してください。",
+          "検索する論文タイトルを入力してください。",
       },
       {
         status: 400,
@@ -39,7 +72,7 @@ export async function GET(
     return NextResponse.json(
       {
         error:
-          "OPENALEX_API_KEYが設定されていません。",
+          "OpenAlex APIキーが設定されていません。",
       },
       {
         status: 500,
@@ -48,154 +81,145 @@ export async function GET(
   }
 
   try {
-    const doi = normalizeDoi(query);
-
-    /*
-     * DOI形式なら、DOIによる完全一致検索を行います。
-     */
-    if (doi) {
-      const endpoint = new URL(
-        "https://api.openalex.org/works"
-      );
-
-     endpoint.searchParams.set(
-       "filter",
-        `doi:https://do*.org/${doi}`
-      );
-
-      endpoint.searchParams.set(
-        "per-page",
-        "1"
-      );
-
-      endpoint.searchParams.set(
-        "api_key",
-        apiKey
-      );
-     const response = await fetch(
-        endpoint,
-        {
-         headers: {
-            Accept:"application/json",
-          },
-         cache: "no-store",
-       }
-      );
-
-      if (!response.ok ){
-        console.error(
-         "OpenAlex DOI lookup failed",
-         response.status,
-          await response.text()
-        )};
-
-       return NextResponse.json(
-         {
-            error:
-             "OpenAlexから論文情報を取得できませんでした。"
-            },
-          {
-           status: 502,
-          }
-        );
-      }
-
-      const data =
-        (await response.json()) as OpenAlexListResponse;
-
-      if (data.results.length === 0) {
-        return NextResponse.json(
-          {
-            error:
-              "指定されたDOIの論文が見つかりませんでした。",
-          },
-          {
-            status: 404,
-          }
-        );
-      }
-
-      return NextResponse.json({
-        papers: [
-          mapOpenAlexWork(
-            data.results[0]
-          ),
-        ],
-      });
-    }
-
-    /*
-     * DOIでなければ、
-     * 論文タイトルまたはキーワードとして検索します。
-     */
     const endpoint = new URL(
-           "https://api.openalex.org/works*
+      OPENALEX_WORKS_URL
     );
 
     endpoint.searchParams.set(
       "search",
       query
-   );
+    );
 
     endpoint.searchParams.set(
       "per-page",
-      "10"
-   );
-
-    endpoint.searchParams.set(      "api_key",
-      apiKey;
-
-    const response = await fetch(
-      endpoint,
-      {
-        headers: {
-          Accept: "application/json",
-        },
-        cache: "no-store",
-      }
+      "5"
     );
 
-   if (!response.ok) {
+    endpoint.searchParams.set(
+      "api_key",
+      apiKey
+    );
+
+    const openAlexResponse =
+      await fetch(endpoint, {
+        headers: {
+          Accept:
+            "application/json",
+        },
+        cache: "no-store",
+      });
+
+    if (!openAlexResponse.ok) {
+      const responseText =
+        await openAlexResponse.text();
+
       console.error(
         "OpenAlex search failed",
-        response.status,
-       await response.text()
+        openAlexResponse.status,
+        responseText
       );
+
       return NextResponse.json(
-       {
+        {
           error:
-           "OpenAlexの検索に失敗しました。",
-        }
+            "OpenAlexから論文情報を取得できませんでした。",
+        },
         {
           status: 502,
-       }
+        }
       );
     }
 
-    const.data =
-      (await response.json() as OpenAlexListResponse;
+    const data =
+      (await openAlexResponse.json()) as OpenAlexResponse;
 
-    const papers = data.results.map(
-     (work: OpenAlexWork) =>
-        mapOpenAlexWork(work)
-    );
+    const papers =
+      data.results.map((work) => {
+        const authors =
+          (work.authorships ?? [])
+            .map(
+              (authorship) =>
+                authorship.author
+                  ?.display_name
+            )
+            .filter(
+              (
+                authorName
+              ): authorName is string =>
+                Boolean(
+                  authorName
+                )
+            );
+
+        const topics =
+          (work.topics ?? [])
+            .slice(0, 5)
+            .map(
+              (topic) =>
+                topic.display_name
+            )
+            .filter(Boolean);
+
+        const url =
+          work.best_oa_location
+            ?.landing_page_url ??
+          work.primary_location
+            ?.landing_page_url ??
+          work.best_oa_location
+            ?.pdf_url ??
+          work.doi ??
+          work.id;
+
+        return {
+          openAlexId:
+            work.id,
+
+          doi:
+            work.doi ??
+            undefined,
+
+          title:
+            work.title,
+
+          authors,
+
+          publicationYear:
+            work.publication_year ??
+            undefined,
+
+          url:
+            url ??
+            undefined,
+
+          citedByCount:
+            work.cited_by_count ??
+            0,
+
+          topics,
+
+          referencedWorks:
+            work.referenced_works ??
+            [],
+        };
+      });
 
     return NextResponse.json({
       papers,
     });
   } catch (error) {
-   console.error(
-      "OpenAlex API*route error",
+    console.error(
+      "OpenAlex API error",
       error
     );
 
-   return NextResponse.json(
-     {
+    return NextResponse.json(
+      {
         error:
-          "論文検索中に*期しないエラーが発生しました。",
+          "論文検索中に予期しないエラーが発生しました。",
       },
-      {        status: 500,
+      {
+        status: 500,
       }
-    )
+    );
   }
 }
