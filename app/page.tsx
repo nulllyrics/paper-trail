@@ -3,20 +3,26 @@
 import AuthGuard from "@/components/AuthGuard";
 import CitationForm from "@/components/CitationForm";
 import CitationNetwork from "@/components/CitationNetwork";
+import CloudAutoLoader from "@/components/CloudAutoLoader";
+import CloudDataStatus from "@/components/CloudDataStatus";
+import CloudMigration from "@/components/CloudMigration";
 import DataBackup from "@/components/DataBackup";
 import OpenAlexSearch from "@/components/OpenAlexSearch";
 import PaperDetails from "@/components/PaperDetails";
 import RecommendationList from "@/components/RecommendationList";
 import ReferenceCandidates from "@/components/ReferenceCandidates";
+import {useCloudCitationMutations} from "@/hooks/useCloudCitationMutations";
+import {useCloudPaperMutations} from "@/hooks/useCloudPaperMutations";
+import {useCloudNodePositionMutations} from "@/hooks/useCloudNodePositionMutations";
 import { usePaperStorage } from "@/hooks/usePaperStorage";
 import { getRecommendations } from "@/lib/recommendations";
 import PaperForm from "@/components/PaperForm";
 
 import { BookOpen, Check, Clock3, RotateCcw, Search, X } from "lucide-react";
 
-import { useMemo, useState } from "react";
+import {useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { ReadingStatus } from "@/types/paper";
+import type { Citation, NodePosition, NodePositions, Paper, ReadingStatus } from "@/types/paper";
 
 type StatusFilter = "all" | ReadingStatus;
 
@@ -37,11 +43,82 @@ export default function HomePage() {
     resetData,
   } = usePaperStorage();
 
+  const {
+  savingCloudPaper,
+  cloudPaperError,
+  addCloudPaper,
+  updateCloudPaper,
+  deleteCloudPaper,
+  clearCloudPaperError,
+  } = useCloudPaperMutations();
+
+  const {
+  savingCloudCitation,
+  cloudCitationError,
+  addCloudCitation,
+  deleteCloudCitation,
+  clearCloudCitationError,
+} = useCloudCitationMutations();
+
+const {
+  savingCloudNodePosition,
+  cloudNodePositionError,
+  saveCloudNodePosition,
+  deleteCloudNodePositions,
+  clearCloudNodePositionError,
+} = useCloudNodePositionMutations();
+
+
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 
   const [searchQuery, setSearchQuery] = useState("");
 
   const [selectedPaperId, setSelectedPaperId] = useState<string>();
+
+  const [cloudDataActive, setCloudDataActive] = useState(false);
+
+  const [cloudSaveMessage, setCloudSaveMessage] = useState("");
+
+  const [
+  cloudStartupMessage,
+  setCloudStartupMessage,
+] = useState(
+  "クラウドデータを確認しています。"
+);
+
+
+  const memoSaveTimers =
+  useRef<
+    Map<
+      string,
+      ReturnType<
+        typeof setTimeout
+      >
+    >
+  >(new Map());
+
+  const pendingCloudPaperSaves =
+  useRef<
+    Map<
+      string,
+      Promise<void>
+    >
+  >(new Map());
+
+  useEffect(() => {
+  const timers =
+    memoSaveTimers.current;
+
+  return () => {
+    timers.forEach(
+      (timer) => {
+        clearTimeout(timer);
+      }
+    );
+
+    timers.clear();
+  };
+}, []);
 
   const readCount = papers.filter((paper) => paper.status === "read").length;
 
@@ -95,14 +172,417 @@ export default function HomePage() {
     return papers.find((paper) => paper.id === selectedPaperId);
   }, [papers, selectedPaperId]);
 
-  function handleDeletePaper(paperId: string) {
+  function handleDeletePaper(
+  paperId: string
+) {
+  setCloudSaveMessage("");
+  clearCloudPaperError();
+  clearCloudCitationError();
+clearCloudNodePositionError();
+
+
+  /*
+   * ローカルモードでは、
+   * 従来どおりすぐ削除します。
+   */
+  if (!cloudDataActive) {
     deletePaper(paperId);
-    setSelectedPaperId(undefined);
+    setSelectedPaperId(
+      undefined
+    );
+
+    return;
   }
+
+  setCloudSaveMessage(
+    "論文をクラウドから削除中です。"
+  );
+
+  /*
+   * クラウドからの削除に成功してから、
+   * 画面とlocalStorageから削除します。
+   */
+  void deleteCloudPaper(
+    paperId
+  )
+    .then(() => {
+      deletePaper(paperId);
+
+      setSelectedPaperId(
+        undefined
+      );
+
+      setCloudSaveMessage(
+        "論文をクラウドから削除しました。"
+      );
+    })
+    .catch(() => {
+      setCloudSaveMessage("");
+    });
+}
+
+  function handleAddPaper(
+  paper: Paper
+) {
+  addPaper(paper);
+
+  setCloudSaveMessage("");
+  clearCloudPaperError();
+
+  if (!cloudDataActive) {
+    return;
+  }
+
+  setCloudSaveMessage(
+    "論文をクラウドへ追加中です。"
+  );
+
+  const savePromise =
+    addCloudPaper(paper)
+      .then(() => {
+        setCloudSaveMessage(
+          "論文をクラウドへ追加しました。"
+        );
+      })
+      .catch((error) => {
+        setCloudSaveMessage("");
+
+        throw error;
+      })
+      .finally(() => {
+        pendingCloudPaperSaves
+          .current
+          .delete(
+            paper.id
+          );
+      });
+
+  pendingCloudPaperSaves
+    .current
+    .set(
+      paper.id,
+      savePromise
+    );
+
+  void savePromise.catch(
+    () => {
+      // エラー内容はcloudPaperErrorへ保存されます。
+    }
+  );
+}
+
+function handleAddCitation(
+  citation: Citation
+) {
+  /*
+   * 画面とlocalStorageへ
+   * 引用関係を追加します。
+   */
+  addCitation(citation);
+
+  setCloudSaveMessage("");
+  clearCloudCitationError();
+
+  if (!cloudDataActive) {
+    return;
+  }
+
+  setCloudSaveMessage(
+    "引用関係をクラウドへ追加中です。"
+  );
+
+  void (async () => {
+    try {
+      /*
+       * 接続先の論文がクラウドへ追加中なら、
+       * 追加完了を待ちます。
+       */
+      const citingPaperSave =
+        pendingCloudPaperSaves
+          .current
+          .get(
+            citation.citingPaperId
+          );
+
+      const citedPaperSave =
+        pendingCloudPaperSaves
+          .current
+          .get(
+            citation.citedPaperId
+          );
+
+      if (citingPaperSave) {
+        await citingPaperSave;
+      }
+
+      if (citedPaperSave) {
+        await citedPaperSave;
+      }
+
+      await addCloudCitation(
+        citation
+      );
+
+      setCloudSaveMessage(
+        "引用関係をクラウドへ追加しました。"
+      );
+    } catch {
+      setCloudSaveMessage("");
+    }
+  })();
+}
+
+function handleNodePositionChange(
+  paperId: string,
+  position: NodePosition
+) {
+  /*
+   * 画面とlocalStorageは
+   * ドラッグ終了直後に更新します。
+   */
+  updateNodePosition(
+    paperId,
+    position
+  );
+
+  setCloudSaveMessage("");
+  clearCloudNodePositionError();
+
+  if (!cloudDataActive) {
+    return;
+  }
+
+  setCloudSaveMessage(
+    "ノード位置をクラウドへ保存中です。"
+  );
+
+  void saveCloudNodePosition(
+    paperId,
+    position
+  )
+    .then(() => {
+      setCloudSaveMessage(
+        "ノード位置をクラウドへ保存しました。"
+      );
+    })
+    .catch(() => {
+      setCloudSaveMessage("");
+    });
+}
+
+function handleResetNodePositions() {
+  setCloudSaveMessage("");
+  clearCloudNodePositionError();
+
+  /*
+   * ローカルモードでは、
+   * 端末内の配置だけをリセットします。
+   */
+  if (!cloudDataActive) {
+    resetNodePositions();
+    return;
+  }
+
+  setCloudSaveMessage(
+    "クラウドのノード配置をリセット中です。"
+  );
+
+  /*
+   * クラウド削除に成功してから、
+   * 画面とlocalStorageもリセットします。
+   */
+  void deleteCloudNodePositions()
+    .then(() => {
+      resetNodePositions();
+
+      setCloudSaveMessage(
+        "クラウドのノード配置をリセットしました。"
+      );
+    })
+    .catch(() => {
+      setCloudSaveMessage("");
+    });
+}
+
+
+function handleDeleteCitation(
+  citationId: string
+) {
+  setCloudSaveMessage("");
+  clearCloudCitationError();
+
+  if (!cloudDataActive) {
+    deleteCitation(
+      citationId
+    );
+
+    return;
+  }
+
+  setCloudSaveMessage(
+    "引用関係をクラウドから削除中です。"
+  );
+
+  void deleteCloudCitation(
+    citationId
+  )
+    .then(() => {
+      deleteCitation(
+        citationId
+      );
+
+      setCloudSaveMessage(
+        "引用関係をクラウドから削除しました。"
+      );
+    })
+    .catch(() => {
+      setCloudSaveMessage("");
+    });
+}
+
+  function handleUpdatePaper(
+    paperId: string,
+    changes: Partial<Paper>
+  ) {
+  /*
+   * 先に画面とlocalStorageを更新します。
+   */
+  updatePaper(
+    paperId,
+    changes
+  );
+
+  setCloudSaveMessage("");
+  clearCloudPaperError();
+
+  if (!cloudDataActive) {
+    return;
+  }
+
+  if (
+    changes.memo !== undefined
+  ) {
+    const currentTimer =
+      memoSaveTimers.current.get(
+        paperId,
+      );
+    
+    if (currentTimer) {
+      clearTimeout(
+        currentTimer
+      );
+    }
+
+    setCloudSaveMessage(
+      "メモの入力完了を待っています。"
+    );
+
+    const nextTimer = 
+    setTimeout(() => {
+      memoSaveTimers.current.delete(
+        paperId
+      );
+
+      setCloudSaveMessage(
+        "クラウドへ保存中..."
+      );
+
+      void updateCloudPaper(
+        paperId,
+        {
+          memo:
+          changes.memo,
+        }
+      )
+        .then(() => {
+          setCloudSaveMessage(
+            "クラウドへ保存しました。"
+          );
+        })
+        .catch(() => {
+          setCloudSaveMessage("");
+        });
+    }, 800);
+
+    memoSaveTimers.current.set(
+      paperId,
+      nextTimer
+    );
+
+    return;
+  }
+}
 
   const recommendations = useMemo(() => {
     return getRecommendations(papers, citations);
   }, [papers, citations]);
+
+  const handleCloudAutoLoaded =
+  useCallback(
+    (
+      cloudPapers: Paper[],
+      cloudCitations: Citation[],
+      cloudNodePositions:
+        NodePositions
+    ) => {
+      restoreData(
+        cloudPapers,
+        cloudCitations,
+        cloudNodePositions
+      );
+
+      setCloudDataActive(
+        true
+      );
+
+      setCloudStartupMessage(
+        "クラウドデータを自動で読み込みました。"
+      );
+
+      setCloudSaveMessage(
+        "クラウドデータを使用しています。"
+      );
+
+      clearCloudPaperError();
+      clearCloudCitationError();
+      clearCloudNodePositionError();
+
+      setSelectedPaperId(
+        undefined
+      );
+
+      setSearchQuery("");
+      setStatusFilter("all");
+    },
+    [
+      restoreData,
+      clearCloudPaperError,
+      clearCloudCitationError,
+      clearCloudNodePositionError,
+    ]
+  );
+
+const handleCloudAutoEmpty =
+  useCallback(() => {
+    setCloudDataActive(false);
+
+    setCloudStartupMessage(
+      "クラウドに論文がありません。この端末のデータを引き続き表示しています。"
+    );
+  }, []);
+
+const handleCloudAutoError =
+  useCallback(
+    (message: string) => {
+      setCloudDataActive(false);
+
+      setCloudStartupMessage(
+        "クラウドの自動読込に失敗しました：" +
+          message
+      );
+    },
+    []
+  );
 
   if (!loaded) {
     return (
@@ -120,6 +600,12 @@ export default function HomePage() {
 
   return (
     <AuthGuard>
+      <CloudAutoLoader
+        onLoaded={handleCloudAutoLoaded}
+        onEmpty={handleCloudAutoEmpty}
+        onError={handleCloudAutoError}
+      />
+
       <main className="min-h-screen bg-[#071312] text-slate-100">
         <header className="border-b border-white/10 px-5 py-7">
           <div className="mx-auto max-w-5xl">
@@ -130,6 +616,34 @@ export default function HomePage() {
           <h1 className="mt-3 text-2xl font-semibold sm:text-3xl">
             論文リーディングマップ
           </h1>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+  <span
+    className={[
+      "inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium",
+      cloudDataActive
+        ? "bg-teal-300/10 text-teal-200"
+        : "bg-slate-300/10 text-slate-400",
+    ].join(" ")}
+  >
+    <span
+      className={[
+        "h-2 w-2 rounded-full",
+        cloudDataActive
+          ? "bg-teal-300"
+          : "bg-slate-500",
+      ].join(" ")}
+    />
+
+    {cloudDataActive
+      ? "クラウド同期中"
+      : "ローカルモード"}
+  </span>
+
+  <p className="text-xs text-slate-500">
+    {cloudStartupMessage}
+  </p>
+</div>
 
           <p className="mt-2 text-sm text-slate-400">
             読むほど、知識のつながりが見えてくる。
@@ -243,13 +757,13 @@ export default function HomePage() {
           nodePositions={nodePositions}
           selectedPaperId={selectedPaperId}
           onSelectPaper={setSelectedPaperId}
-          onNodePositionChange={updateNodePosition}
-          onResetNodePositions={resetNodePositions}
+          onNodePositionChange={handleNodePositionChange}
+          onResetNodePositions={handleResetNodePositions}
         />
 
         <PaperDetails
           paper={selectedPaper}
-          onUpdate={updatePaper}
+          onUpdate={handleUpdatePaper}
           onDelete={handleDeletePaper}
         />
 
@@ -258,24 +772,24 @@ export default function HomePage() {
           paper={selectedPaper}
           existingPapers={papers}
           citations={citations}
-          onAddPaper={addPaper}
-          onAddCitation={addCitation}
+          onAddPaper={handleAddPaper}
+          onAddCitation={handleAddCitation}
           onSelectPaper={setSelectedPaperId}
         />
 
         <OpenAlexSearch
           existingPapers={papers}
-          onAdd={addPaper}
+          onAdd={handleAddPaper}
           onAdded={setSelectedPaperId}
         />
 
-        <PaperForm onAdd={addPaper} onAdded={setSelectedPaperId} />
+        <PaperForm onAdd={handleAddPaper} onAdded={setSelectedPaperId} />
 
         <CitationForm
           papers={papers}
           citations={citations}
-          onAdd={addCitation}
-          onDelete={deleteCitation}
+          onAdd={handleAddCitation}
+          onDelete={handleDeleteCitation}
         />
 
         <DataBackup
@@ -298,6 +812,136 @@ export default function HomePage() {
             setStatusFilter("all");
           }}
         />
+{ !cloudDataActive && (
+        <CloudMigration
+  papers={papers}
+  citations={citations}
+  nodePositions={
+    nodePositions
+  }
+/>
+)}
+
+<section className="rounded-2xl border border-white/10 bg-white/[0.025] p-5">
+  <h2 className="text-sm font-medium text-slate-300">
+    クラウドの確認・復旧
+  </h2>
+
+  <p className="mt-2 text-xs leading-5 text-slate-500">
+    通常はログイン後にクラウドデータが
+    自動的に読み込まれます。
+    下の機能は、同期状況の確認や
+    手動での再読み込みに使用します。
+  </p>
+</section>
+
+<CloudDataStatus
+  localPapers={papers}
+  localCitations={citations}
+  localNodePositions={nodePositions}
+  onApplyCloudData={(
+    cloudPapers,
+    cloudCitations,
+    cloudNodePositions
+  ) => {
+    restoreData(
+      cloudPapers,
+      cloudCitations,
+      cloudNodePositions
+    );
+
+    setCloudDataActive(true);
+setCloudSaveMessage(
+  "クラウドデータを使用しています。"
+);
+clearCloudPaperError();
+
+    setSelectedPaperId(
+      undefined
+    );
+
+    setSearchQuery("");
+    setStatusFilter("all");
+  }}
+/>
+
+{cloudDataActive && (
+  <section className="rounded-2xl border border-sky-300/20 bg-sky-300/[0.04] p-5">
+    <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+      <div>
+        <h2 className="font-medium text-sky-100">
+          クラウド保存モード
+        </h2>
+
+        <p className="mt-1 text-sm text-slate-400">
+          読書状態とメモの変更を
+          Supabaseへ保存します。
+        </p>
+      </div>
+
+      <span
+        className={[
+          "w-fit rounded-full px-3 py-1.5 text-xs font-medium",
+          savingCloudPaper ||
+          savingCloudCitation ||
+          savingCloudNodePosition
+            ? "bg-amber-300/10 text-amber-200"
+            : "bg-teal-300/10 text-teal-200",
+        ].join(" ")}
+      >
+        {savingCloudPaper ||
+          savingCloudCitation ||
+          savingCloudNodePosition
+          ? "保存中"
+          : "クラウド接続中"}
+      </span>
+    </div>
+
+    {cloudSaveMessage && (
+      <p className="mt-3 text-sm text-teal-200">
+        {cloudSaveMessage}
+      </p>
+    )}
+
+    {cloudPaperError && (
+      <div className="mt-3 rounded-xl border border-red-300/20 bg-red-300/[0.06] p-4">
+        <p className="text-sm leading-6 text-red-200">
+          {cloudPaperError}
+        </p>
+
+        <p className="mt-2 text-xs leading-5 text-slate-500">
+          画面とlocalStorageは更新されていますが、
+          Supabaseへの保存に失敗しました。
+          {cloudCitationError && (
+  <div className="mt-3 rounded-xl border border-red-300/20 bg-red-300/[0.06] p-4">
+    <p className="text-sm leading-6 text-red-200">
+      {cloudCitationError}
+    </p>
+
+    <p className="mt-2 text-xs leading-5 text-slate-500">
+      画面またはlocalStorageの引用関係と、
+      Supabaseの内容が一致していない可能性があります。
+    </p>
+  </div>
+)}
+          {cloudNodePositionError && (
+  <div className="mt-3 rounded-xl border border-red-300/20 bg-red-300/[0.06] p-4">
+    <p className="text-sm leading-6 text-red-200">
+      {cloudNodePositionError}
+    </p>
+
+    <p className="mt-2 text-xs leading-5 text-slate-500">
+      画面とlocalStorageのノード位置は
+      更新されていますが、
+      Supabaseへの保存に失敗しました。
+    </p>
+  </div>
+)}
+        </p>
+      </div>
+    )}
+  </section>
+)}
 
         <section className="rounded-2xl border border-white/10 bg-white/[0.04] p-5 sm:p-6">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
@@ -400,7 +1044,7 @@ export default function HomePage() {
 
                       <p className="mt-1 text-sm leading-6 text-slate-400">
                         {paper.authors.join(", ") || "著者不明"}
-
+c
                         {paper.publicationYear
                           ? ` · ${paper.publicationYear}`
                           : ""}
@@ -418,9 +1062,7 @@ export default function HomePage() {
                       onChange={(event) => {
                         const status = event.target.value as ReadingStatus;
 
-                        updatePaper(paper.id, {
-                          status,
-                        });
+                        void handleUpdatePaper(paper.id, { status });
                       }}
                       className="shrink-0 rounded-xl border border-white/10 bg-[#10201e] px-4 py-3 text-sm outline-none focus:border-teal-300/50"
                     >
